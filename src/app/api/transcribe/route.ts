@@ -39,11 +39,34 @@ async function transcribeWithGroq(audioPath: string, groqKey: string): Promise<s
   if (!response.ok) {
     const errBody = await response.text();
     console.error("[Groq Whisper]", response.status, errBody);
-    throw new Error(`Groq Whisper erro ${response.status}: ${errBody.slice(0, 200)}`);
+    const err = new Error(`Groq Whisper erro ${response.status}: ${errBody.slice(0, 200)}`);
+    (err as { status?: number }).status = response.status;
+    throw err;
   }
 
   const result = await response.json();
   return result.text || "";
+}
+
+/**
+ * Hub de IAs v1 — rotação local do pool Groq (pool-lite): tenta cada chave
+ * em ordem; em 429/401/403 passa para a próxima. O executor do servidor
+ * (`transcribeWithPool`, em `@/lib/server/aiPoolExecutor`) faz o mesmo com
+ * `ApiKeyItem[]`; esta rota ainda trabalha com `string[]` vindas do
+ * header/env, por isso o wrapper local.
+ */
+async function transcribeWithPool(audioPath: string, keys: string[]): Promise<string> {
+  let lastError = "";
+  for (let i = 0; i < keys.length; i++) {
+    try {
+      return await transcribeWithGroq(audioPath, keys[i]);
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      lastError = err instanceof Error ? err.message : "Erro desconhecido";
+      console.warn(`[Transcribe] Groq key #${i + 1}/${keys.length} falhou (HTTP ${status ?? "?"}), tentando proxima...`);
+    }
+  }
+  throw new Error(lastError || "Todas as chaves Groq falharam.");
 }
 
 async function extractAudio(videoPath: string, audioPath: string): Promise<void> {
@@ -78,10 +101,17 @@ export const maxDuration = 120;
 export async function POST(request: NextRequest) {
   const tempDir = join(tmpdir(), `nexia-transcribe-${Date.now()}`);
   try {
-    const groqKey = request.headers.get("x-groq-key") || process.env.GROQ_API_KEY || process.env.NEXT_PUBLIC_GROQ_API_KEY || "";
-    console.log("[Transcribe] groq key from header:", !!request.headers.get("x-groq-key"), "length:", groqKey.length);
+    // Hub de IAs v1: lista de chaves Groq (rotação em 429/401/403).
+    // Precedência mantida: header avulso, lista via header, envs.
+    const groqKeys: string[] = [
+      request.headers.get("x-groq-key") || "",
+      ...(request.headers.get("x-groq-keys") || "").split(",").map((k) => k.trim()),
+      process.env.GROQ_API_KEY || "",
+      process.env.NEXT_PUBLIC_GROQ_API_KEY || "",
+    ].filter((k) => k?.trim());
+    console.log("[Transcribe] groq keys disponiveis:", groqKeys.length);
 
-    if (!groqKey) {
+    if (groqKeys.length === 0) {
       return NextResponse.json(
         { error: "Chave da API da Groq nao encontrada. Configure-a em Configuracoes > API Keys." },
         { status: 400 }
@@ -159,7 +189,7 @@ export async function POST(request: NextRequest) {
               "-acodec", "libmp3lame", "-q:a", "4", "-y", chunkPath,
             ], { timeout: 60000, env: { ...process.env, PATH: getEnhancedPath() } });
             try {
-              const chunkText = await transcribeWithGroq(chunkPath, groqKey);
+              const chunkText = await transcribeWithPool(chunkPath, groqKeys);
               if (chunkText.trim()) texts.push(chunkText);
             } catch (e) { console.error(`[Transcribe] chunk ${i} failed:`, e); }
             try { fs.unlinkSync(chunkPath); } catch {}
@@ -167,7 +197,7 @@ export async function POST(request: NextRequest) {
           transcript = texts.join("\n\n");
         } else {
           console.log("[Transcribe] sending audio to Groq Whisper...");
-          transcript = await transcribeWithGroq(audioPath, groqKey);
+          transcript = await transcribeWithPool(audioPath, groqKeys);
           console.log("[Transcribe] transcript length:", transcript.length);
         }
         method = "groq_whisper";

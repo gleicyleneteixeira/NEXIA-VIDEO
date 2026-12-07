@@ -9,8 +9,10 @@ const STORAGE_KEY = "nexia_api_keys_config";
 const DEFAULT_API_KEYS: ApiKeysConfig = {
   groqApiKey: "",
   openRouterApiKey: "",
+  grokApiKey: "",
   groqKeyPool: [],
   openRouterKeyPool: [],
+  grokKeyPool: [],
   autoRotateOnRateLimit: true,
   prioritizeGroq: true,
 };

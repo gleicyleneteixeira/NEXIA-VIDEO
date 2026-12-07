@@ -239,7 +239,7 @@ async function callOpenRouter(
         return { error: "Requisicao cancelada." };
       }
 
-      console.log(`🔑 Model: ${model} | Key: ...${key.slice(-6)}`);
+      console.log(`🔑 Model: ${model} | Key #${apiKeys.indexOf(key) + 1}/${apiKeys.length}`);
 
       const modelController = new AbortController();
       const modelTimeout = setTimeout(() => modelController.abort(), MODEL_TIMEOUT);
