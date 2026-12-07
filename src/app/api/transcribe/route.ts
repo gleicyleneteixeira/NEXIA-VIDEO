@@ -5,6 +5,9 @@ import { join } from "path";
 import fs from "fs";
 import { execFile } from "child_process";
 import { promisify } from "util";
+import { transcribeWithPool } from "@/lib/server/aiPoolExecutor";
+import { normalizeKeyPool } from "@/lib/aiHubPool";
+import type { ApiKeyItem } from "@/types/aiProviders";
 
 const execFileAsync = promisify(execFile);
 
@@ -19,54 +22,26 @@ function getEnhancedPath(): string {
   return [...extra, base].join(process.platform === "win32" ? ";" : ":");
 }
 
-async function transcribeWithGroq(audioPath: string, groqKey: string): Promise<string> {
+/**
+ * Hub de IAs v1 (fase 2): transcrição pelo executor do servidor
+ * (`transcribeWithPool`, em `@/lib/server/aiPoolExecutor`), que roda o
+ * Whisper no Groq com rotação do pool (429 = cooldown de 60 s e próxima
+ * chave; 401/403 = descarta a chave). Substitui o wrapper local (pool-lite)
+ * e o `transcribeWithGroq` desta rota. Timeout por tentativa: 120 s (o
+ * mesmo que o `AbortSignal.timeout(120000)` antigo). ffmpeg, chunking,
+ * upload no Supabase e insert em `media_gallery` não mudam.
+ */
+async function transcribeFile(audioPath: string, groqPool: ApiKeyItem[]): Promise<string> {
   const audioBuffer = fs.readFileSync(audioPath);
   const audioBlob = new Blob([audioBuffer], { type: "audio/mpeg" });
-  const audioFile = new File([audioBlob], "audio.mp3", { type: "audio/mpeg" });
-
-  const formData = new FormData();
-  formData.append("file", audioFile);
-  formData.append("model", "whisper-large-v3");
-  formData.append("language", "pt");
-
-  const response = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${groqKey}` },
-    body: formData,
-    signal: AbortSignal.timeout(120000),
+  const result = await transcribeWithPool({
+    audio: audioBlob,
+    filename: "audio.mp3",
+    language: "pt",
+    keysByProvider: { groq: groqPool },
+    timeoutMs: 120000,
   });
-
-  if (!response.ok) {
-    const errBody = await response.text();
-    console.error("[Groq Whisper]", response.status, errBody);
-    const err = new Error(`Groq Whisper erro ${response.status}: ${errBody.slice(0, 200)}`);
-    (err as { status?: number }).status = response.status;
-    throw err;
-  }
-
-  const result = await response.json();
-  return result.text || "";
-}
-
-/**
- * Hub de IAs v1 — rotação local do pool Groq (pool-lite): tenta cada chave
- * em ordem; em 429/401/403 passa para a próxima. O executor do servidor
- * (`transcribeWithPool`, em `@/lib/server/aiPoolExecutor`) faz o mesmo com
- * `ApiKeyItem[]`; esta rota ainda trabalha com `string[]` vindas do
- * header/env, por isso o wrapper local.
- */
-async function transcribeWithPool(audioPath: string, keys: string[]): Promise<string> {
-  let lastError = "";
-  for (let i = 0; i < keys.length; i++) {
-    try {
-      return await transcribeWithGroq(audioPath, keys[i]);
-    } catch (err) {
-      const status = (err as { status?: number })?.status;
-      lastError = err instanceof Error ? err.message : "Erro desconhecido";
-      console.warn(`[Transcribe] Groq key #${i + 1}/${keys.length} falhou (HTTP ${status ?? "?"}), tentando proxima...`);
-    }
-  }
-  throw new Error(lastError || "Todas as chaves Groq falharam.");
+  return result.text;
 }
 
 async function extractAudio(videoPath: string, audioPath: string): Promise<void> {
@@ -110,6 +85,7 @@ export async function POST(request: NextRequest) {
       process.env.NEXT_PUBLIC_GROQ_API_KEY || "",
     ].filter((k) => k?.trim());
     console.log("[Transcribe] groq keys disponiveis:", groqKeys.length);
+    const groqPool = normalizeKeyPool(groqKeys, "groq");
 
     if (groqKeys.length === 0) {
       return NextResponse.json(
@@ -189,7 +165,7 @@ export async function POST(request: NextRequest) {
               "-acodec", "libmp3lame", "-q:a", "4", "-y", chunkPath,
             ], { timeout: 60000, env: { ...process.env, PATH: getEnhancedPath() } });
             try {
-              const chunkText = await transcribeWithPool(chunkPath, groqKeys);
+              const chunkText = await transcribeFile(chunkPath, groqPool);
               if (chunkText.trim()) texts.push(chunkText);
             } catch (e) { console.error(`[Transcribe] chunk ${i} failed:`, e); }
             try { fs.unlinkSync(chunkPath); } catch {}
@@ -197,7 +173,7 @@ export async function POST(request: NextRequest) {
           transcript = texts.join("\n\n");
         } else {
           console.log("[Transcribe] sending audio to Groq Whisper...");
-          transcript = await transcribeWithPool(audioPath, groqKeys);
+          transcript = await transcribeFile(audioPath, groqPool);
           console.log("[Transcribe] transcript length:", transcript.length);
         }
         method = "groq_whisper";

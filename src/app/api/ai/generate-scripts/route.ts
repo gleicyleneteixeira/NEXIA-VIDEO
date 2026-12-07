@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { buildViralScriptPrompt } from "@/services/aiScriptEngine";
+import { executeWithPool } from "@/lib/server/aiPoolExecutor";
+import { normalizeKeyPool, type PoolProvider } from "@/lib/aiHubPool";
+import type { ApiKeyItem } from "@/types/aiProviders";
 
 const SYSTEM_INSTRUCTION = `Voce e o Diretor de Copywriting do SaaS NEXIA VIDEO.
 Sua unica funcao e receber o input do usuario (mesmo que seja uma ideia vaga, um desabafo desorganizado, sem pontuacao ou um texto longo) e criar roteiros virais e persuasivos para Reels/TikTok/Shorts.
@@ -614,106 +617,89 @@ function normalizeVariation(v: Record<string, unknown>): Record<string, unknown>
   return obj;
 }
 
-async function callOpenRouter(
-  apiKeys: string[],
+type ScriptProvider = "openrouter" | "groq" | "ollama";
+
+const PROVIDER_LABEL: Record<ScriptProvider, string> = {
+  openrouter: "OpenRouter",
+  groq: "Groq",
+  ollama: "Ollama",
+};
+
+/**
+ * Hub de IAs v1 (fase 2): tenta os modelos do provedor em ordem usando o
+ * executor único do pool (`executeWithPool`, em `@/lib/server/aiPoolExecutor`).
+ * Substitui as antigas `callOpenRouter` / `callGroq` / `callOllama`, que
+ * faziam o loop chave x modelo (e o `fetch` direto) dentro desta rota.
+ * Preserva: mesma ordem de modelos por provedor, `max_tokens` por
+ * quantidade, resultado parcial (`bestResult`) quando nenhum modelo devolve
+ * a quantidade cheia, e o slug-hint do OpenRouter ("use this slug instead:
+ * ...") — o modelo sugerido entra na lista e é tentado em seguida.
+ * Timeout por tentativa: 60 s (openrouter/groq) ou 90 s (ollama).
+ * Mudança de comportamento: o 429 agora marca a chave em cooldown de 60 s
+ * dentro do executor e tenta a próxima chave do pool, em vez de encerrar o
+ * loop de modelos (o `break` antigo também era acionado por qualquer erro
+ * 429/401/403 já registrado em `errorDetails`, mesmo de outro modelo).
+ */
+async function callProviderWithPool(
+  provider: ScriptProvider,
   models: string[],
   systemPrompt: string,
   userPrompt: string,
-  expectedQuantity: number
+  expectedQuantity: number,
+  keysByProvider: Partial<Record<PoolProvider, ApiKeyItem[]>>,
+  timeoutMs: number,
+  siteUrl?: string,
+  appTitle?: string,
 ): Promise<{ variations: Record<string, unknown>[]; usedModel: string } | { error: string }> {
-  const MODEL_TIMEOUT = 60000;
   let bestResult: { variations: Record<string, unknown>[]; usedModel: string } | null = null;
   const errorDetails: string[] = [];
+  const modelsToTry = [...models];
 
-  for (const key of apiKeys) {
-    if (!key?.trim()) continue;
-    for (const model of models) {
-      const apiController = new AbortController();
-      const apiTimeout = setTimeout(() => apiController.abort(), MODEL_TIMEOUT);
-
-      try {
-        const maxTokens = Math.min(8192, 2000 + expectedQuantity * 1100);
-        const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: "Bearer " + key,
-            "HTTP-Referer": "https://contenthub.app",
-            "X-Title": "ContentHub",
-          },
-          body: JSON.stringify({
-            model,
-            messages: [
-              { role: "system", content: systemPrompt },
-              { role: "user", content: userPrompt },
-            ],
-            max_tokens: maxTokens,
-            temperature: 0.8,
-          }),
-          signal: apiController.signal,
-        });
-
-        if (!res.ok) {
-          let detail = "HTTP " + res.status;
-          let hintSlug: string | null = null;
-          try {
-            const errData = await res.json();
-            const msg =
-              errData?.error?.message || errData?.message ||
-              (typeof errData?.error === "string" ? errData.error : "");
-            if (msg) detail += ": " + String(msg).slice(0, 160);
-
-            const match = /use this slug instead:\s*([\w.\-/:]+)/i.exec(String(msg || ""));
-            if (match?.[1]) hintSlug = match[1].trim();
-          } catch {}
-          errorDetails.push(`[openrouter:${model}] ${detail}`);
-
-          if (hintSlug && !models.includes(hintSlug)) {
-            models.push(hintSlug);
-            errorDetails.push(`[openrouter:${model}] -> tentando alternativa: ${hintSlug}`);
-          }
-
-          if (res.status === 429 || res.status === 401 || res.status === 403) {
-            break;
-          }
-          continue;
+  for (let mi = 0; mi < modelsToTry.length; mi++) {
+    const model = modelsToTry[mi];
+    const maxTokens = Math.min(8192, 2000 + expectedQuantity * 1100);
+    try {
+      const result = await executeWithPool({
+        providerOrder: [provider],
+        model,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt },
+        ],
+        keysByProvider,
+        timeoutMs,
+        maxTokens,
+        temperature: 0.8,
+        ...(siteUrl ? { siteUrl } : {}),
+        ...(appTitle ? { appTitle } : {}),
+      });
+      const content = result.content || "";
+      const variations = parseJsonResponse(content);
+      if (variations && variations.length > 0) {
+        if (variations.length >= expectedQuantity) {
+          return { variations, usedModel: model };
         }
-
-        const data = await res.json();
-        const content = data.choices?.[0]?.message?.content || "";
-
-        if (data.error?.message) {
-          errorDetails.push(`[openrouter:${model}] ${String(data.error.message).slice(0, 160)}`);
+        if (!bestResult || variations.length > bestResult.variations.length) {
+          bestResult = { variations, usedModel: model };
         }
-
-        if (!content || content.trim().length === 0) {
-          errorDetails.push(`[openrouter:${model}] resposta vazia`);
-          continue;
-        }
-
-        const variations = parseJsonResponse(content);
-        if (variations && variations.length > 0) {
-          if (variations.length >= expectedQuantity) {
-            return { variations, usedModel: model };
-          }
-          if (!bestResult || variations.length > bestResult.variations.length) {
-            bestResult = { variations, usedModel: model };
-          }
-          errorDetails.push(`[openrouter:${model}] retornou ${variations.length}/${expectedQuantity} roteiros`);
-        } else {
-          errorDetails.push(`[openrouter:${model}] JSON nao parseado (${content.length} chars)`);
-        }
-      } catch (err) {
-        errorDetails.push(
-          `[openrouter:${model}] ${err instanceof Error ? (err.name === "AbortError" ? "timeout (60s)" : err.message.slice(0, 120)) : "erro desconhecido"}`
-        );
-        continue;
-      } finally {
-        clearTimeout(apiTimeout);
+        errorDetails.push(`[${provider}:${model}] retornou ${variations.length}/${expectedQuantity} roteiros`);
+      } else {
+        errorDetails.push(`[${provider}:${model}] JSON nao parseado (${content.length} chars)`);
       }
-
-      if (errorDetails.some((e) => e.includes("429") || e.includes("401") || e.includes("403"))) {
-        break;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "erro desconhecido";
+      errorDetails.push(`[${provider}:${model}] ${message.slice(0, 160)}`);
+      // Slug-hint do OpenRouter: o erro traz o modelo sugerido ("use this
+      // slug instead: ..."); ele entra na lista e é tentado em seguida.
+      if (provider === "openrouter") {
+        const match = /use this slug instead:\s*([\w.\-/:]+)/i.exec(message);
+        if (match?.[1]) {
+          const hintSlug = match[1].trim();
+          if (!modelsToTry.includes(hintSlug)) {
+            modelsToTry.push(hintSlug);
+            errorDetails.push(`[${provider}:${model}] -> tentando alternativa: ${hintSlug}`);
+          }
+        }
       }
     }
   }
@@ -727,179 +713,8 @@ async function callOpenRouter(
       : "Nenhuma requisicao foi concluida";
 
   return {
-    error:
-      "Todos os modelos OpenRouter falharam. " + summary,
+    error: `Todos os modelos ${PROVIDER_LABEL[provider]} falharam. ` + summary,
   };
-}
-
-async function callGroq(
-  apiKey: string,
-  models: string[],
-  systemPrompt: string,
-  userPrompt: string,
-  expectedQuantity: number
-): Promise<{ variations: Record<string, unknown>[]; usedModel: string } | { error: string }> {
-  const MODEL_TIMEOUT = 60000;
-  let bestResult: { variations: Record<string, unknown>[]; usedModel: string } | null = null;
-  const errorDetails: string[] = [];
-
-  if (!apiKey?.trim()) {
-    return { error: "Groq API key nao fornecida" };
-  }
-
-  for (const model of models) {
-    const apiController = new AbortController();
-    const apiTimeout = setTimeout(() => apiController.abort(), MODEL_TIMEOUT);
-
-    try {
-      const maxTokens = Math.min(8192, 2000 + expectedQuantity * 1100);
-      const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: "Bearer " + apiKey,
-        },
-        body: JSON.stringify({
-          model,
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt },
-          ],
-          max_tokens: maxTokens,
-          temperature: 0.8,
-        }),
-        signal: apiController.signal,
-      });
-
-      if (!res.ok) {
-        let detail = "HTTP " + res.status;
-        try {
-          const errData = await res.json();
-          const msg = errData?.error?.message || "";
-          if (msg) detail += ": " + String(msg).slice(0, 160);
-        } catch {}
-        errorDetails.push(`[groq:${model}] ${detail}`);
-        if (res.status === 429 || res.status === 401 || res.status === 403) break;
-        continue;
-      }
-
-      const data = await res.json();
-      const content = data.choices?.[0]?.message?.content || "";
-
-      if (!content || content.trim().length === 0) {
-        errorDetails.push(`[groq:${model}] resposta vazia`);
-        continue;
-      }
-
-      const variations = parseJsonResponse(content);
-      if (variations && variations.length > 0) {
-        if (variations.length >= expectedQuantity) {
-          return { variations, usedModel: model };
-        }
-        if (!bestResult || variations.length > bestResult.variations.length) {
-          bestResult = { variations, usedModel: model };
-        }
-        errorDetails.push(`[groq:${model}] retornou ${variations.length}/${expectedQuantity} roteiros`);
-      } else {
-        errorDetails.push(`[groq:${model}] JSON nao parseado (${content.length} chars)`);
-      }
-    } catch (err) {
-      errorDetails.push(
-        `[groq:${model}] ${err instanceof Error ? (err.name === "AbortError" ? "timeout (60s)" : err.message.slice(0, 120)) : "erro desconhecido"}`
-      );
-      continue;
-    } finally {
-      clearTimeout(apiTimeout);
-    }
-  }
-
-  if (bestResult) return bestResult;
-
-  const uniqueDetails = [...new Set(errorDetails)].slice(0, 5);
-  const summary = uniqueDetails.length > 0 ? uniqueDetails.join(" | ") : "Nenhuma requisicao foi concluida";
-
-  return { error: "Todos os modelos Groq falharam. " + summary };
-}
-
-async function callOllama(
-  models: string[],
-  systemPrompt: string,
-  userPrompt: string,
-  expectedQuantity: number
-): Promise<{ variations: Record<string, unknown>[]; usedModel: string } | { error: string }> {
-  const MODEL_TIMEOUT = 90000;
-  let bestResult: { variations: Record<string, unknown>[]; usedModel: string } | null = null;
-  const errorDetails: string[] = [];
-
-  for (const model of models) {
-    const apiController = new AbortController();
-    const apiTimeout = setTimeout(() => apiController.abort(), MODEL_TIMEOUT);
-
-    try {
-      const maxTokens = Math.min(8192, 2000 + expectedQuantity * 1100);
-      const res = await fetch("http://localhost:11434/v1/chat/completions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model,
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt },
-          ],
-          max_tokens: maxTokens,
-          temperature: 0.8,
-          stream: false,
-        }),
-        signal: apiController.signal,
-      });
-
-      if (!res.ok) {
-        let detail = "HTTP " + res.status;
-        try {
-          const errData = await res.json();
-          const msg = errData?.error?.message || "";
-          if (msg) detail += ": " + String(msg).slice(0, 160);
-        } catch {}
-        errorDetails.push(`[ollama:${model}] ${detail}`);
-        continue;
-      }
-
-      const data = await res.json();
-      const content = data.choices?.[0]?.message?.content || "";
-
-      if (!content || content.trim().length === 0) {
-        errorDetails.push(`[ollama:${model}] resposta vazia`);
-        continue;
-      }
-
-      const variations = parseJsonResponse(content);
-      if (variations && variations.length > 0) {
-        if (variations.length >= expectedQuantity) {
-          return { variations, usedModel: model };
-        }
-        if (!bestResult || variations.length > bestResult.variations.length) {
-          bestResult = { variations, usedModel: model };
-        }
-        errorDetails.push(`[ollama:${model}] retornou ${variations.length}/${expectedQuantity} roteiros`);
-      } else {
-        errorDetails.push(`[ollama:${model}] JSON nao parseado (${content.length} chars)`);
-      }
-    } catch (err) {
-      errorDetails.push(
-        `[ollama:${model}] ${err instanceof Error ? (err.name === "AbortError" ? "timeout (90s)" : err.message.slice(0, 120)) : "erro desconhecido"}`
-      );
-      continue;
-    } finally {
-      clearTimeout(apiTimeout);
-    }
-  }
-
-  if (bestResult) return bestResult;
-
-  const uniqueDetails = [...new Set(errorDetails)].slice(0, 5);
-  const summary = uniqueDetails.length > 0 ? uniqueDetails.join(" | ") : "Nenhuma requisicao foi concluida";
-
-  return { error: "Todos os modelos Ollama falharam. " + summary };
 }
 
 export async function POST(request: NextRequest) {
@@ -998,6 +813,11 @@ export async function POST(request: NextRequest) {
           ? ["groq", "openrouter", "ollama"]
           : ["openrouter", "groq", "ollama"];
 
+    // Hub de IAs v1 (fase 2): pools normalizados uma vez por requisicao; o
+    // loop chave x modelo vive no executor (`executeWithPool`).
+    const openrouterPool = normalizeKeyPool(openrouterKeys, "openrouter");
+    const groqPool = normalizeKeyPool(groqKey?.trim() ? [groqKey.trim()] : [], "groq");
+
     let result: { variations: Record<string, unknown>[]; usedModel: string } | { error: string } | null = null;
     const allErrors: string[] = [];
 
@@ -1016,7 +836,7 @@ export async function POST(request: NextRequest) {
         for (const pm of PAID_FALLBACK_MODELS) {
           if (!modelsToTry.includes(pm)) modelsToTry.push(pm);
         }
-        result = await callOpenRouter(openrouterKeys, modelsToTry, SYSTEM_INSTRUCTION, userPrompt, quantity);
+        result = await callProviderWithPool("openrouter", modelsToTry, SYSTEM_INSTRUCTION, userPrompt, quantity, { openrouter: openrouterPool }, 60000, "https://contenthub.app", "ContentHub");
         if (!("error" in result)) break;
         allErrors.push(`[openrouter] ${result.error}`);
         result = null;
@@ -1024,14 +844,14 @@ export async function POST(request: NextRequest) {
 
       if (provider === "groq" && hasGroq) {
         const groqModels = [...GROQ_FREE_MODELS];
-        result = await callGroq(groqKey.trim(), groqModels, SYSTEM_INSTRUCTION, userPrompt, quantity);
+        result = await callProviderWithPool("groq", groqModels, SYSTEM_INSTRUCTION, userPrompt, quantity, { groq: groqPool }, 60000);
         if (!("error" in result)) break;
         allErrors.push(`[groq] ${result.error}`);
         result = null;
       }
 
       if (provider === "ollama") {
-        result = await callOllama([...OLLAMA_MODELS], SYSTEM_INSTRUCTION, userPrompt, quantity);
+        result = await callProviderWithPool("ollama", [...OLLAMA_MODELS], SYSTEM_INSTRUCTION, userPrompt, quantity, {}, 90000);
         if (!("error" in result)) break;
         allErrors.push(`[ollama] ${result.error}`);
         result = null;
