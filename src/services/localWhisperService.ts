@@ -56,7 +56,12 @@ type NativeImporter = (url: string) => Promise<unknown>;
 let transformersModule: TransformersModule | null = null;
 const transcriberCache = new Map<WhisperModelId, Promise<Transcriber>>();
 
-const STALL_TIMEOUT_MS = 15000;
+/**
+ * Tempo sem progresso antes de considerar o download travado. Era 15 s,
+ * curto demais para baixar o modelo Base (~145 MB) numa conexão lenta —
+ * o download era abortado e a transcrição falhava sem motivo claro.
+ */
+const STALL_TIMEOUT_MS = 60000;
 const STALL_CHECK_INTERVAL_MS = 2000;
 
 /**
@@ -261,8 +266,14 @@ export const LocalWhisperService = {
 
       onProgress?.(95, "Processando texto transcrito...");
 
+      const text = typeof output === "string" ? output : output.text || "";
+      if (!text.trim()) {
+        throw new Error(
+          "O Whisper rodou, mas a transcrição voltou vazia. Pode ser um áudio sem fala, muito baixo ou com ruído — confira se o arquivo tem áudio e tente de novo (ou troque para o modelo Base, mais preciso).",
+        );
+      }
       onProgress?.(100, "Transcricao finalizada com sucesso!");
-      return typeof output === "string" ? output : output.text || "";
+      return text;
     } catch (err: unknown) {
       if (err instanceof DOMException && err.name === "AbortError") {
         throw new Error("Operacao cancelada pelo usuario.");

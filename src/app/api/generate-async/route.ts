@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
+import { executeWithPool } from "@/lib/server/aiPoolExecutor";
+import { normalizeKeyPool } from "@/lib/aiHubPool";
 
 const DURATIONS: Record<string, { label: string; words: number; hint: string }> = {
   "15s": { label: "15 segundos (Ultra-rapido)", words: 35, hint: "Apenas hook + CTA. Frases curtas, impacto maximo, ritmo acelerado. Sem desenvolvimento." },
@@ -230,99 +232,98 @@ async function callOpenRouter(
 ): Promise<CallResult | { error: string }> {
   const MODEL_TIMEOUT = 45000;
   let bestResult: CallResult | null = null;
+  const pool = normalizeKeyPool(apiKeys, "openrouter");
 
-  for (const key of apiKeys) {
-    if (!key?.trim()) continue;
-
-    for (const model of models) {
-      if (signal.aborted) {
-        return { error: "Requisicao cancelada." };
-      }
-
-      console.log(`🔑 Model: ${model} | Key: ...${key.slice(-6)}`);
-
-      const modelController = new AbortController();
-      const modelTimeout = setTimeout(() => modelController.abort(), MODEL_TIMEOUT);
-
-      const onParentAbort = () => modelController.abort();
-      signal.addEventListener("abort", onParentAbort, { once: true });
-
-      try {
-        const startTime = Date.now();
-        const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Authorization": "Bearer " + key,
-            "HTTP-Referer": "https://contenthub.app",
-            "X-Title": "ContentHub",
-          },
-          body: JSON.stringify({
-            model,
-            messages: [
-              { role: "system", content: systemPrompt },
-              { role: "user", content: userPrompt },
-            ],
-            max_tokens: 16000,
-            temperature: 0.8,
-          }),
-          signal: modelController.signal,
-        });
-
-        const elapsed = Date.now() - startTime;
-
-        if (!res.ok) {
-          const errData = await res.json().catch(() => null);
-          const errMsg = errData?.error?.message || `Erro HTTP ${res.status}`;
-          console.warn(`⚠️ ${model} HTTP ${res.status} (${elapsed}ms): ${errMsg}`);
-          if (res.status === 429 || res.status === 401 || res.status === 403) {
-            break;
-          }
-          continue;
-        }
-
-        const data = await res.json();
-        const content = data.choices?.[0]?.message?.content || "";
-        console.log(`📄 ${model} (${elapsed}ms) RAW:`, content);
-
-        if (!content || content.trim().length === 0) {
-          console.warn(`⚠️ ${model} retornou conteudo vazio, tentando proximo...`);
-          continue;
-        }
-
-        const variations = parseJsonResponse(content);
-        if (variations && variations.length > 0) {
-          console.log(`✅ JSON valido com ${variations.length} variacoes (esperado ${expectedQuantity}) do modelo ${model}`);
-
-          if (variations.length >= expectedQuantity) {
-            return { variations, usedKey: key, usedModel: model };
-          }
-
-          if (!bestResult || variations.length > bestResult.variations.length) {
-            bestResult = { variations, usedKey: key, usedModel: model };
-          }
-
-          console.log(`⚠️ ${model} retornou apenas ${variations.length}/${expectedQuantity}, tentando proximo modelo...`);
-          continue;
-        }
-
-        console.warn(`⚠️ ${model} retornou JSON invalido, tentando proximo...`);
-      } catch (err) {
-        if (err instanceof Error && err.name === "AbortError") {
-          if (signal.aborted) {
-            return { error: "Requisicao cancelada." };
-          }
-          console.warn(`⚠️ ${model} timeout apos ${MODEL_TIMEOUT / 1000}s, tentando proximo...`);
-          continue;
-        }
-        console.warn(`⚠️ Falha de conexao com ${model}:`, err);
-      } finally {
-        clearTimeout(modelTimeout);
-        signal.removeEventListener("abort", onParentAbort);
-      }
-
-      await new Promise((r) => setTimeout(r, 500));
+  // Timeout global (300 s, criado no POST): se disparar no meio de uma
+  // tentativa, a espera é interrompida e a rota responde na hora. O `fetch`
+  // do executor segue em segundo plano, pois `executeWithPool` não aceita
+  // `AbortSignal` — o limite por tentativa continua sendo MODEL_TIMEOUT.
+  const abortPromise = new Promise<never>((_, reject) => {
+    if (signal.aborted) {
+      const err = new Error("Requisicao cancelada.");
+      err.name = "AbortError";
+      reject(err);
+      return;
     }
+    signal.addEventListener(
+      "abort",
+      () => {
+        const err = new Error("Requisicao cancelada.");
+        err.name = "AbortError";
+        reject(err);
+      },
+      { once: true }
+    );
+  });
+
+  for (const model of models) {
+    if (signal.aborted) {
+      return { error: "Requisicao cancelada." };
+    }
+
+    console.log(`🔑 Model: ${model} | Keys: ${pool.length}`);
+
+    try {
+      const startTime = Date.now();
+      // Hub de IAs v1 (fase 2): o loop chave x modelo vive no executor
+      // (`executeWithPool`); aqui só validamos o JSON de cada modelo, na
+      // mesma ordem de antes. `usedKey` agora é o NOME da chave no pool
+      // (ex.: "OpenRouter #1"), nunca o valor da chave.
+      const result = await Promise.race([
+        executeWithPool({
+          providerOrder: ["openrouter"],
+          model,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt },
+          ],
+          keysByProvider: { openrouter: pool },
+          timeoutMs: MODEL_TIMEOUT,
+          maxTokens: 16000,
+          temperature: 0.8,
+          siteUrl: "https://contenthub.app",
+          appTitle: "ContentHub",
+        }),
+        abortPromise,
+      ]);
+      const elapsed = Date.now() - startTime;
+      const content = result.content || "";
+      console.log(`📄 ${model} (${elapsed}ms) RAW:`, content);
+
+      if (!content || content.trim().length === 0) {
+        console.warn(`⚠️ ${model} retornou conteudo vazio, tentando proximo...`);
+        continue;
+      }
+
+      const variations = parseJsonResponse(content);
+      if (variations && variations.length > 0) {
+        console.log(`✅ JSON valido com ${variations.length} variacoes (esperado ${expectedQuantity}) do modelo ${model}`);
+
+        if (variations.length >= expectedQuantity) {
+          return { variations, usedKey: result.usedKeyName ?? "", usedModel: model };
+        }
+
+        if (!bestResult || variations.length > bestResult.variations.length) {
+          bestResult = { variations, usedKey: result.usedKeyName ?? "", usedModel: model };
+        }
+
+        console.log(`⚠️ ${model} retornou apenas ${variations.length}/${expectedQuantity}, tentando proximo modelo...`);
+        continue;
+      }
+
+      console.warn(`⚠️ ${model} retornou JSON invalido, tentando proximo...`);
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") {
+        if (signal.aborted) {
+          return { error: "Requisicao cancelada." };
+        }
+        console.warn(`⚠️ ${model} timeout apos ${MODEL_TIMEOUT / 1000}s, tentando proximo...`);
+        continue;
+      }
+      console.warn(`⚠️ Falha de conexao com ${model}:`, err);
+    }
+
+    await new Promise((r) => setTimeout(r, 500));
   }
   if (bestResult) {
     console.log(`⚠️ Usando melhor resultado: ${bestResult.variations.length} variacoes do modelo ${bestResult.usedModel}`);

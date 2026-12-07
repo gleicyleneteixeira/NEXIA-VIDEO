@@ -1,6 +1,131 @@
 import { NextRequest, NextResponse } from "next/server";
+import { transcribeWithPool } from "@/lib/server/aiPoolExecutor";
+import { normalizeKeyPool } from "@/lib/aiHubPool";
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
+
+/**
+ * Fallback para YouTube sem legenda: baixa só o áudio via Cobalt (mesmo
+ * mecanismo de `/api/download-media`) e transcreve com o Whisper da Groq
+ * pelo executor do Hub. Limite: 24 MB por chamada Groq — áudio maior deve
+ * ir pelo upload de arquivo (`/api/transcribe`), que corta em pedaços.
+ */
+const COBALT_INSTANCES = [
+  "https://api.cobalt.tools",
+  "https://api-dl.cgm.rs",
+  "https://cobalt.canine.tools",
+];
+const GROQ_AUDIO_LIMIT = 24 * 1024 * 1024;
+
+async function downloadYouTubeAudio(url: string): Promise<Buffer> {
+  const errors: string[] = [];
+  for (const instance of COBALT_INSTANCES) {
+    try {
+      const resp = await fetch(`${instance}/`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "User-Agent": UA,
+        },
+        body: JSON.stringify({
+          url,
+          downloadMode: "audio",
+          audioFormat: "mp3",
+          filenameStyle: "pretty",
+        }),
+        signal: AbortSignal.timeout(30000),
+      });
+      const data = (await resp.json().catch(() => null)) as {
+        status?: string;
+        url?: string;
+        picker?: Array<{ url?: string }>;
+        error?: { code?: string } | string;
+      } | null;
+      if (!data) {
+        errors.push(`${instance}: resposta inválida`);
+        continue;
+      }
+      if (data.status === "error") {
+        errors.push(`${instance}: ${typeof data.error === "string" ? data.error : data.error?.code || "erro"}`);
+        continue;
+      }
+      const downloadUrl =
+        data.url || data.picker?.[0]?.url || "";
+      if (!downloadUrl) {
+        errors.push(`${instance}: sem URL de download`);
+        continue;
+      }
+      const mediaResp = await fetch(downloadUrl, {
+        headers: { "User-Agent": UA },
+        signal: AbortSignal.timeout(120000),
+      });
+      if (!mediaResp.ok) {
+        errors.push(`${instance}: download falhou (${mediaResp.status})`);
+        continue;
+      }
+      return Buffer.from(await mediaResp.arrayBuffer());
+    } catch (err) {
+      errors.push(`${instance}: ${err instanceof Error ? err.message : "timeout"}`);
+    }
+  }
+  throw new Error(
+    `Não foi possível baixar o áudio deste vídeo (servidores de download indisponíveis). ${errors.join("; ").slice(0, 200)}`,
+  );
+}
+
+async function transcribeYouTubeAudio(
+  url: string,
+): Promise<{ ok: true; transcript: string } | { ok: false; message: string }> {
+  const groqKeys = [process.env.GROQ_API_KEY || "", process.env.NEXT_PUBLIC_GROQ_API_KEY || ""].filter(
+    (k) => k?.trim(),
+  );
+  if (groqKeys.length === 0) {
+    return {
+      ok: false,
+      message:
+        "Este vídeo não tem legendas e não há chave da Groq no servidor para transcrever o áudio. Cadastre uma chave em Configurações > API Keys, ou baixe o vídeo e envie o arquivo na aba de transcrição.",
+    };
+  }
+  let audio: Buffer;
+  try {
+    audio = await downloadYouTubeAudio(url);
+  } catch (err) {
+    return { ok: false, message: err instanceof Error ? err.message : "Falha ao baixar o áudio do vídeo." };
+  }
+  if (audio.length > GROQ_AUDIO_LIMIT) {
+    return {
+      ok: false,
+      message:
+        "Este vídeo não tem legendas e o áudio dele passa de 24 MB, então não dá para transcrever direto pelo link. Baixe o vídeo e envie o arquivo na aba de transcrição — lá ele é cortado em pedaços e transcrito por completo.",
+    };
+  }
+  try {
+    const result = await transcribeWithPool({
+      audio: new Blob([audio], { type: "audio/mpeg" }),
+      filename: "youtube-audio.mp3",
+      language: "pt",
+      keysByProvider: { groq: normalizeKeyPool(groqKeys, "groq") },
+      timeoutMs: 120000,
+    });
+    if (!result.text.trim()) {
+      return {
+        ok: false,
+        message: "O áudio foi transcrito, mas voltou vazio. Pode ser um vídeo sem fala ou com o áudio muito baixo.",
+      };
+    }
+    return { ok: true, transcript: result.text };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "falha na transcrição";
+    if (/429/.test(msg)) {
+      return { ok: false, message: "A Groq recusou a transcrição por limite atingido (429) em todas as chaves. Aguarde alguns minutos e tente de novo." };
+    }
+    if (/401|403/.test(msg)) {
+      return { ok: false, message: "A chave da Groq foi recusada (401/403). Confira a chave em Configurações > API Keys." };
+    }
+    return { ok: false, message: `A transcrição do áudio falhou: ${msg.slice(0, 200)}` };
+  }
+}
 
 function extractVideoId(url: string): string | null {
   try {
@@ -237,12 +362,24 @@ export async function POST(request: NextRequest) {
       });
     }
 
+    // Sem legenda: tenta baixar o áudio e transcrever com o Whisper da Groq.
+    // Se não der, devolve o motivo real em vez de só "sem legendas".
+    const fallback = await transcribeYouTubeAudio(url);
+    if (fallback.ok) {
+      return NextResponse.json({
+        success: true,
+        transcript: fallback.transcript,
+        used_ai: true,
+        method: "groq_whisper_link",
+      });
+    }
+
     return NextResponse.json({
       success: false,
       transcript: "",
       used_ai: false,
       method: "none",
-      message: "Este video nao possui legendas disponiveis.",
+      message: fallback.message,
     });
   } catch (error) {
     return NextResponse.json(

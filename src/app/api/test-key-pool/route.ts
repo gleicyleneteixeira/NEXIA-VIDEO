@@ -43,6 +43,18 @@ export async function POST(request: NextRequest) {
               messages: [{ role: "user", content: "Hi" }],
               max_tokens: 1,
             };
+          } else if (provider === "grok") {
+            testUrl = "https://api.x.ai/v1/chat/completions";
+            headers = {
+              Authorization: `Bearer ${keyItem.key}`,
+              "Content-Type": "application/json",
+            };
+            bodyPayload = {
+              // Modelo padrão configurável via env; sem env, usa grok-4.
+              model: process.env.GROK_DEFAULT_MODEL || "grok-4",
+              messages: [{ role: "user", content: "Hi" }],
+              max_tokens: 1,
+            };
           } else {
             return {
               id: keyItem.id,

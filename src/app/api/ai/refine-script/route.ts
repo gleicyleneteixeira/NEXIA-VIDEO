@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
+import { executeWithPool, HubExecutionError } from "@/lib/server/aiPoolExecutor";
+import { normalizeKeyPool } from "@/lib/aiHubPool";
 
 const DEFAULT_MODEL = "google/gemini-2.5-flash:free";
 const TIMEOUT_MS = 20000;
@@ -93,80 +95,49 @@ export async function POST(request: NextRequest) {
       modelsToTry.push(DEFAULT_MODEL);
     }
 
+    // Hub de IAs v1: o loop chave x modelo agora vive no executor do pool
+    // (`@/lib/server/aiPoolExecutor`). Aqui só validamos o JSON de cada
+    // modelo tentado, na mesma ordem de antes.
+    const pool = normalizeKeyPool(keyList, "openrouter");
     let lastError = "Todos os modelos falharam.";
 
-    for (const key of keyList) {
-      for (const m of modelsToTry) {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
-        try {
-          const res = await fetch(
-            "https://openrouter.ai/api/v1/chat/completions",
-            {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                Authorization: "Bearer " + key,
-                "HTTP-Referer": "https://contenthub.app",
-                "X-Title": "ContentHub",
-              },
-              body: JSON.stringify({
-                model: m,
-                messages: [
-                  { role: "system", content: systemPrompt },
-                  { role: "user", content: userPrompt },
-                ],
-                temperature: 0.9,
-                max_tokens: 1024,
-              }),
-              signal: controller.signal,
-            }
-          );
-          clearTimeout(timeout);
-
-          if (!res.ok) {
-            const errData = await res.json().catch(() => null) as
-              | { error?: { message?: string } }
-              | null;
-            const msg =
-              errData?.error?.message ||
-              `erro HTTP ${res.status}`;
-            lastError = `OpenRouter ${res.status}: ${msg}`;
-            if (res.status === 429 || res.status === 401 || res.status === 403) {
-              break;
-            }
-            continue;
-          }
-
-          const data = await res.json();
-          const content: string =
-            data?.choices?.[0]?.message?.content || "";
-          const parsed = extractJsonObject(content);
-
-          if (parsed && typeof parsed.hook === "string") {
-            return NextResponse.json({
-              headline:
-                typeof parsed.headline === "string" ? parsed.headline : undefined,
-              hook: parsed.hook,
-              painOrDesire:
-                typeof parsed.painOrDesire === "string"
-                  ? parsed.painOrDesire
-                  : undefined,
-              solution:
-                typeof parsed.solution === "string" ? parsed.solution : undefined,
-              cta: typeof parsed.cta === "string" ? parsed.cta : undefined,
-            });
-          }
-
-          lastError = "A IA nao retornou um objeto JSON valido.";
-        } catch (err) {
-          clearTimeout(timeout);
-          if (err instanceof Error && err.name === "AbortError") {
-            lastError = "A IA demorou muito para responder. Tente novamente.";
-          } else {
-            lastError = err instanceof Error ? err.message : "Erro desconhecido";
-          }
-          continue;
+    for (const m of modelsToTry) {
+      try {
+        const result = await executeWithPool({
+          providerOrder: ["openrouter"],
+          model: m,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt },
+          ],
+          keysByProvider: { openrouter: pool },
+          timeoutMs: TIMEOUT_MS,
+          maxTokens: 1024,
+          temperature: 0.9,
+          siteUrl: "https://contenthub.app",
+          appTitle: "ContentHub",
+        });
+        const parsed = extractJsonObject(result.content);
+        if (parsed && typeof parsed.hook === "string") {
+          return NextResponse.json({
+            headline:
+              typeof parsed.headline === "string" ? parsed.headline : undefined,
+            hook: parsed.hook,
+            painOrDesire:
+              typeof parsed.painOrDesire === "string"
+                ? parsed.painOrDesire
+                : undefined,
+            solution:
+              typeof parsed.solution === "string" ? parsed.solution : undefined,
+            cta: typeof parsed.cta === "string" ? parsed.cta : undefined,
+          });
+        }
+        lastError = "A IA nao retornou um objeto JSON valido.";
+      } catch (err) {
+        if (err instanceof HubExecutionError) {
+          lastError = err.message;
+        } else {
+          lastError = err instanceof Error ? err.message : "Erro desconhecido";
         }
       }
     }
@@ -175,7 +146,7 @@ export async function POST(request: NextRequest) {
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "Erro interno" },
-      { status: 400 }
+      { status: 500 }
     );
   }
 }
