@@ -24,6 +24,8 @@ import {
 import { createClient } from "@/lib/supabase/client";
 import { useOpenRouterModel } from "@/hooks/useOpenRouterModel";
 import { getApiKeysConfig } from "@/lib/aiHubStore";
+import { extractAndCompressAudio } from "@/utils/audioExtractor";
+import { sanitizeTranscript } from "@/utils/transcriptSanitizer";
 
 type VideoObjective = "vendas" | "seguidores" | "viralizar" | "engajamento" | "outros" | "";
 
@@ -81,6 +83,8 @@ export default function PreProductionPage() {
   const [extractUrl, setExtractUrl] = useState("");
   const [isExtracting, setIsExtracting] = useState(false);
   const [extractError, setExtractError] = useState("");
+  const [extractStatus, setExtractStatus] = useState("");
+  const [extractInfo, setExtractInfo] = useState("");
   const [transcript, setTranscript] = useState("");
   const [isTransforming, setIsTransforming] = useState(false);
   const [transformError, setTransformError] = useState("");
@@ -105,8 +109,17 @@ export default function PreProductionPage() {
     }
   };
 
-  // "Extrair Áudio": envia um vídeo ou áudio e transcreve com o Whisper
-  // da Groq pelo Hub (/api/transcribe). O áudio é extraído no servidor.
+  // "Extrair Áudio": caminho do videoooo, corrigido.
+  // 1º) Extrai e comprime o áudio NO NAVEGADOR (16 kHz mono, volume
+  // normalizado): um vídeo de 50–100 MB vira um WAV leve, sem depender do
+  // ffmpeg do servidor e sem estourar o limite de upload.
+  // 2º) Envia só esse WAV leve para /api/transcribe (Whisper Groq pelo Hub).
+  // 3º) Se o navegador não conseguir decodificar o arquivo, NÃO inventa
+  // duração nem manda o original disfarçado: envia o arquivo original
+  // para o servidor, que extrai com ffmpeg. Se isso também falhar, mostra
+  // o erro real em vez de "sucesso" vazio.
+  // A transcrição passa pelo sanitizeTranscript (tira loops e alucinações
+  // típicas do Whisper) antes de aparecer na tela.
   const handleExtractAudio = async () => {
     if (!extractFile) {
       setExtractError("Escolha um vídeo ou áudio primeiro.");
@@ -114,22 +127,52 @@ export default function PreProductionPage() {
     }
     setIsExtracting(true);
     setExtractError("");
+    setExtractStatus("");
+    setExtractInfo("");
     setTransformedResult("");
     setTransformedMode("");
     try {
       const keys = getHubKeys();
-      const form = new FormData();
-      form.append("file", extractFile);
       const headers: Record<string, string> = {};
       if (keys.groq.length > 0) headers["x-groq-keys"] = keys.groq.join(",");
+
+      let fileToSend: File = extractFile;
+      try {
+        const extracted = await extractAndCompressAudio(extractFile, (s) =>
+          setExtractStatus(s),
+        );
+        fileToSend = new File(
+          [extracted.audioBlob],
+          extractFile.name.replace(/\.[^/.]+$/, "") + ".wav",
+          { type: "audio/wav" },
+        );
+        setExtractInfo(
+          `Áudio otimizado no navegador: ${extracted.originalSizeMb} MB → ${extracted.optimizedSizeMb} MB (${extracted.compressionRatio}) · ${extracted.durationSeconds}s`,
+        );
+      } catch (extractErr) {
+        // Caminho do videoooo quebrado (devolver o original com duração
+        // inventada) NÃO é usado: o original vai para o servidor, que
+        // extrai com ffmpeg — e o motivo fica visível para a usuária.
+        setExtractInfo(
+          "O navegador não conseguiu extrair o áudio; enviando o arquivo original para o servidor.",
+        );
+        setExtractStatus("");
+        void extractErr;
+      }
+
+      setExtractStatus("Transcrevendo com o Whisper da Groq...");
+      const form = new FormData();
+      form.append("file", fileToSend);
       const response = await fetch("/api/transcribe", { method: "POST", headers, body: form });
       const data = await response.json().catch(() => null);
       if (!response.ok || !data?.transcript?.trim()) {
         throw new Error(data?.error || "A transcrição falhou. Tente de novo.");
       }
-      setTranscript(data.transcript);
+      setTranscript(sanitizeTranscript(data.transcript));
+      setExtractStatus("");
     } catch (err) {
       setExtractError(err instanceof Error ? err.message : "Erro ao extrair o áudio.");
+      setExtractStatus("");
     } finally {
       setIsExtracting(false);
     }
@@ -156,7 +199,7 @@ export default function PreProductionPage() {
       if (!response.ok || !data?.transcript?.trim()) {
         throw new Error(data?.message || data?.error || "Não consegui extrair o vídeo deste link.");
       }
-      setTranscript(data.transcript);
+      setTranscript(sanitizeTranscript(data.transcript));
     } catch (err) {
       setExtractError(err instanceof Error ? err.message : "Erro ao extrair o vídeo.");
     } finally {
@@ -501,6 +544,12 @@ Gere ${videoCount > 1 ? `${videoCount} variações de roteiro` : "o roteiro"} no
                   )}
                 </button>
               </div>
+            )}
+            {extractStatus && (
+              <p className="mt-3 text-sm text-slate-400">{extractStatus}</p>
+            )}
+            {extractInfo && (
+              <p className="mt-1 text-xs text-slate-500">{extractInfo}</p>
             )}
             {extractError && (
               <p className="mt-3 text-sm text-red-400">{extractError}</p>

@@ -255,13 +255,21 @@ export const LocalWhisperService = {
 
       onProgress?.(80, "Transcrevendo a fala em portugues...");
 
+      // Parâmetros do caminho certo do videoooo: janelas de 30 s com 5 s de
+      // sobreposição (não perde a palavra da borda do corte) e travas
+      // contra loops/alucinações do Whisper (repetição e temperatura 0).
+      // Antes era chunk de 60 s sem sobreposição e sem essas travas.
       const output = await transcriber(audioData, {
         language: "portuguese",
         task: "transcribe",
-        chunk_length_s: 60,
-        stride_length_s: 0,
+        chunk_length_s: 30,
+        stride_length_s: 5,
         return_timestamps: false,
         max_new_tokens: 448,
+        condition_on_previous_text: false,
+        repetition_penalty: 1.3,
+        no_repeat_ngram_size: 4,
+        temperature: 0,
       });
 
       onProgress?.(95, "Processando texto transcrito...");
