@@ -63,6 +63,13 @@ export interface ExecuteWithPoolOptions {
   onPoolUpdate?: (provider: PoolProvider, pool: ApiKeyItem[]) => void | Promise<void>;
 }
 
+/** Um trecho da transcrição com tempo (em segundos, relativo ao áudio enviado). */
+export interface TranscriptionSegment {
+  start: number;
+  end: number;
+  text: string;
+}
+
 export interface TranscribeWithPoolOptions {
   /** Áudio (File/Blob vindo de `formData`, ou `Blob` montado no servidor). */
   audio: Blob;
@@ -72,6 +79,12 @@ export interface TranscribeWithPoolOptions {
   keysByProvider: Partial<Record<"groq", ApiKeyItem[]>>;
   timeoutMs?: number;
   onPoolUpdate?: (provider: "groq", pool: ApiKeyItem[]) => void | Promise<void>;
+  /**
+   * Se true, pede `verbose_json` ao Groq e devolve `segments` com tempos.
+   * Serve para juntar pedaços de áudio longo sem duplicar nem perder a
+   * palavra da borda do corte (ver `/api/transcribe`). Default: false.
+   */
+  segments?: boolean;
 }
 
 export interface TranscribeWithPoolResult {
@@ -80,6 +93,8 @@ export interface TranscribeWithPoolResult {
   provider: "groq";
   usedKeyName?: string;
   logs: HubAttemptLog[];
+  /** Só quando `options.segments` é true e o Groq devolveu segmentos. */
+  segments?: TranscriptionSegment[];
 }
 
 /** Erro lançado quando todos os provedores/chaves falham (carrega os logs). */
@@ -346,11 +361,11 @@ async function callGroqTranscription(
   apiKey: string,
   options: TranscribeWithPoolOptions,
   timeoutMs: number,
-): Promise<{ text: string; model: string }> {
+): Promise<{ text: string; model: string; segments?: TranscriptionSegment[] }> {
   const form = new FormData();
   form.append("file", options.audio, options.filename ?? "audio.mp3");
   form.append("model", GROQ_WHISPER_MODEL);
-  form.append("response_format", "json");
+  form.append("response_format", options.segments ? "verbose_json" : "json");
   if (options.language) form.append("language", options.language);
   const response = await fetchWithTimeout(
     `${AI_PROVIDERS.groq.baseUrl}/audio/transcriptions`,
@@ -371,8 +386,20 @@ async function callGroqTranscription(
       errorBody.error?.message ?? `Groq API error: ${response.status}`,
     );
   }
-  const data = (await response.json()) as { text?: string };
-  return { text: data.text ?? "", model: GROQ_WHISPER_MODEL };
+  const data = (await response.json()) as {
+    text?: string;
+    segments?: Array<{ start?: number; end?: number; text?: string }>;
+  };
+  const segments = options.segments
+    ? (data.segments ?? [])
+        .map((s) => ({
+          start: typeof s.start === "number" ? s.start : 0,
+          end: typeof s.end === "number" ? s.end : 0,
+          text: (s.text ?? "").trim(),
+        }))
+        .filter((s) => s.text !== "")
+    : undefined;
+  return { text: data.text ?? "", model: GROQ_WHISPER_MODEL, segments };
 }
 
 /**
@@ -420,6 +447,7 @@ export async function transcribeWithPool(
         provider: "groq",
         usedKeyName: key.name,
         logs,
+        segments: result.segments,
       };
     } catch (error) {
       const durationMs = Date.now() - startedAt;
