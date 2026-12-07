@@ -16,9 +16,14 @@ import {
   Megaphone,
   FileText,
   Cpu,
+  Upload,
+  Link2,
+  FileAudio,
+  Video,
 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import { useOpenRouterModel } from "@/hooks/useOpenRouterModel";
+import { getApiKeysConfig } from "@/lib/aiHubStore";
 
 type VideoObjective = "vendas" | "seguidores" | "viralizar" | "engajamento" | "outros" | "";
 
@@ -69,6 +74,142 @@ export default function PreProductionPage() {
   const [isSaving, setIsSaving] = useState(false);
   const [generatedScript, setGeneratedScript] = useState("");
   const [hook, setHook] = useState("");
+
+  // Extrair áudio / vídeo -> transcrição -> roteiro ou SEO com #
+  const [extractMode, setExtractMode] = useState<"audio" | "video">("audio");
+  const [extractFile, setExtractFile] = useState<File | null>(null);
+  const [extractUrl, setExtractUrl] = useState("");
+  const [isExtracting, setIsExtracting] = useState(false);
+  const [extractError, setExtractError] = useState("");
+  const [transcript, setTranscript] = useState("");
+  const [isTransforming, setIsTransforming] = useState(false);
+  const [transformError, setTransformError] = useState("");
+  const [transformedResult, setTransformedResult] = useState("");
+  const [transformedMode, setTransformedMode] = useState<"roteiro" | "seo" | "">("");
+
+  // Chaves do Hub (pool em Configurações > API Keys) + chave avulsa do
+  // OpenRouter desta tela. Só os valores, nunca em log.
+  const getHubKeys = () => {
+    try {
+      const config = getApiKeysConfig();
+      const pick = (pool: { key: string; isActive?: boolean }[]) =>
+        pool.filter((i) => i.isActive !== false).map((i) => i.key).filter(Boolean);
+      const openrouter = [...pick(config.openRouterKeyPool), apiKey].filter(Boolean);
+      return {
+        groq: pick(config.groqKeyPool),
+        openrouter: [...new Set(openrouter)],
+        grok: pick(config.grokKeyPool),
+      };
+    } catch {
+      return { groq: [] as string[], openrouter: apiKey ? [apiKey] : [], grok: [] as string[] };
+    }
+  };
+
+  // "Extrair Áudio": envia um vídeo ou áudio e transcreve com o Whisper
+  // da Groq pelo Hub (/api/transcribe). O áudio é extraído no servidor.
+  const handleExtractAudio = async () => {
+    if (!extractFile) {
+      setExtractError("Escolha um vídeo ou áudio primeiro.");
+      return;
+    }
+    setIsExtracting(true);
+    setExtractError("");
+    setTransformedResult("");
+    setTransformedMode("");
+    try {
+      const keys = getHubKeys();
+      const form = new FormData();
+      form.append("file", extractFile);
+      const headers: Record<string, string> = {};
+      if (keys.groq.length > 0) headers["x-groq-keys"] = keys.groq.join(",");
+      const response = await fetch("/api/transcribe", { method: "POST", headers, body: form });
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data?.transcript?.trim()) {
+        throw new Error(data?.error || "A transcrição falhou. Tente de novo.");
+      }
+      setTranscript(data.transcript);
+    } catch (err) {
+      setExtractError(err instanceof Error ? err.message : "Erro ao extrair o áudio.");
+    } finally {
+      setIsExtracting(false);
+    }
+  };
+
+  // "Extrair Vídeo": cola o link (YouTube) e pega a transcrição dele
+  // (/api/transcript). Sem legenda, o servidor baixa o áudio e transcreve.
+  const handleExtractVideo = async () => {
+    if (!extractUrl.trim()) {
+      setExtractError("Cole o link do vídeo primeiro.");
+      return;
+    }
+    setIsExtracting(true);
+    setExtractError("");
+    setTransformedResult("");
+    setTransformedMode("");
+    try {
+      const response = await fetch("/api/transcript", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: extractUrl.trim() }),
+      });
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data?.transcript?.trim()) {
+        throw new Error(data?.message || data?.error || "Não consegui extrair o vídeo deste link.");
+      }
+      setTranscript(data.transcript);
+    } catch (err) {
+      setExtractError(err instanceof Error ? err.message : "Erro ao extrair o vídeo.");
+    } finally {
+      setIsExtracting(false);
+    }
+  };
+
+  // A partir da transcrição: roteiro OU descrição SEO com hashtags.
+  const handleTransform = async (mode: "roteiro" | "seo") => {
+    if (!transcript.trim()) {
+      setTransformError("Extraia o áudio ou o vídeo primeiro para ter uma transcrição.");
+      return;
+    }
+    setIsTransforming(true);
+    setTransformError("");
+    try {
+      const keys = getHubKeys();
+      const objectiveLabel = videoObjective === "outros"
+        ? customObjective
+        : objectives.find((o) => o.value === videoObjective)?.label || "";
+      const response = await fetch("/api/ai/from-transcript", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          transcript,
+          mode,
+          nicho: profile.nicho,
+          publico_alvo: profile.publico_alvo,
+          produto_servico: profile.produto_servico,
+          objetivo: objectiveLabel,
+          model: selectedModel,
+          keysByProvider: keys,
+        }),
+      });
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data?.content?.trim()) {
+        throw new Error(data?.error || "Não consegui gerar. Tente de novo.");
+      }
+      setTransformedResult(data.content);
+      setTransformedMode(mode);
+    } catch (err) {
+      setTransformError(err instanceof Error ? err.message : "Erro ao transformar a transcrição.");
+    } finally {
+      setIsTransforming(false);
+    }
+  };
+
+  const handleUseAsScript = () => {
+    if (!transformedResult.trim()) return;
+    setGeneratedScript(transformedResult);
+    const lines = transformedResult.split("\n").filter((l: string) => l.trim());
+    setHook(lines[0]?.substring(0, 150) || transformedResult.substring(0, 150));
+  };
 
   const saveProfile = async () => {
     setIsSaving(true);
@@ -269,6 +410,153 @@ Gere ${videoCount > 1 ? `${videoCount} variações de roteiro` : "o roteiro"} no
             </div>
           </div>
 
+          {/* A partir de um vídeo ou áudio */}
+          <div className="bg-[#0f172a] border border-slate-800 rounded-2xl p-6">
+            <div className="flex items-center gap-2 mb-2">
+              <FileAudio className="w-5 h-5 text-[var(--primary)]" />
+              <h2 className="text-lg font-bold text-white">A partir de um vídeo ou áudio</h2>
+            </div>
+            <p className="text-sm text-slate-400 mb-4">
+              Extraia o áudio ou o vídeo, veja a transcrição e transforme em roteiro ou em descrição SEO com hashtags.
+            </p>
+            <div className="flex gap-2 mb-4">
+              <button
+                onClick={() => setExtractMode("audio")}
+                className={`flex-1 py-2 rounded-xl border text-sm font-medium transition-all ${
+                  extractMode === "audio"
+                    ? "bg-[var(--primary)]/10 border-[var(--primary)]/30 text-white"
+                    : "bg-[#1e293b] border-slate-700 text-slate-400 hover:border-slate-600"
+                }`}
+              >
+                🎙️ Extrair Áudio
+              </button>
+              <button
+                onClick={() => setExtractMode("video")}
+                className={`flex-1 py-2 rounded-xl border text-sm font-medium transition-all ${
+                  extractMode === "video"
+                    ? "bg-[var(--primary)]/10 border-[var(--primary)]/30 text-white"
+                    : "bg-[#1e293b] border-slate-700 text-slate-400 hover:border-slate-600"
+                }`}
+              >
+                🎬 Extrair Vídeo
+              </button>
+            </div>
+            {extractMode === "audio" ? (
+              <div className="space-y-3">
+                <label className="flex items-center justify-center gap-2 w-full px-4 py-3 rounded-xl bg-[#1e293b] border border-dashed border-slate-600 text-slate-300 text-sm cursor-pointer hover:border-[var(--primary)] transition-all">
+                  <Upload className="w-4 h-4" />
+                  {extractFile ? extractFile.name : "Escolher vídeo ou áudio (MP4, MP3, WAV...)"}
+                  <input
+                    type="file"
+                    accept="video/*,audio/*"
+                    className="hidden"
+                    onChange={(e) => setExtractFile(e.target.files?.[0] || null)}
+                  />
+                </label>
+                <button
+                  onClick={handleExtractAudio}
+                  disabled={isExtracting || !extractFile}
+                  className="w-full py-3 rounded-xl bg-gradient-to-r from-[var(--primary)] to-[var(--accent-pink)] text-white font-bold hover:opacity-90 transition-opacity disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
+                >
+                  {isExtracting ? (
+                    <>
+                      <Loader2 className="w-5 h-5 animate-spin" />
+                      Extraindo e transcrevendo...
+                    </>
+                  ) : (
+                    <>
+                      <FileAudio className="w-5 h-5" />
+                      Extrair Áudio e Transcrever
+                    </>
+                  )}
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <div className="flex items-center gap-2 px-4 py-3 rounded-xl bg-[#1e293b] border border-slate-700">
+                  <Link2 className="w-4 h-4 text-slate-400 shrink-0" />
+                  <input
+                    type="url"
+                    value={extractUrl}
+                    onChange={(e) => setExtractUrl(e.target.value)}
+                    placeholder="Cole o link do vídeo (YouTube)..."
+                    className="w-full bg-transparent text-white placeholder-slate-500 outline-none text-sm"
+                  />
+                </div>
+                <button
+                  onClick={handleExtractVideo}
+                  disabled={isExtracting || !extractUrl.trim()}
+                  className="w-full py-3 rounded-xl bg-gradient-to-r from-[var(--primary)] to-[var(--accent-pink)] text-white font-bold hover:opacity-90 transition-opacity disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
+                >
+                  {isExtracting ? (
+                    <>
+                      <Loader2 className="w-5 h-5 animate-spin" />
+                      Extraindo e transcrevendo...
+                    </>
+                  ) : (
+                    <>
+                      <Video className="w-5 h-5" />
+                      Extrair Vídeo e Transcrever
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+            {extractError && (
+              <p className="mt-3 text-sm text-red-400">{extractError}</p>
+            )}
+            {transcript && (
+              <div className="mt-4 space-y-3">
+                <div>
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-xs text-slate-400 font-medium">TRANSCRIÇÃO ({transcript.length} caracteres)</span>
+                    <button
+                      onClick={() => handleCopy(transcript)}
+                      className="text-slate-400 hover:text-white transition-colors"
+                    >
+                      <Copy className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <textarea
+                    value={transcript}
+                    onChange={(e) => setTranscript(e.target.value)}
+                    className="w-full h-32 px-4 py-3 rounded-xl bg-[#1e293b] border border-slate-700 text-white text-sm focus:border-[var(--primary)] outline-none resize-none"
+                  />
+                  <p className="text-xs text-slate-500 mt-1">Confira e corrija a transcrição antes de transformar — o roteiro e a descrição saem dela.</p>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    onClick={() => handleTransform("roteiro")}
+                    disabled={isTransforming}
+                    className="py-3 rounded-xl bg-gradient-to-r from-[var(--primary)] to-[var(--accent-pink)] text-white font-bold hover:opacity-90 transition-opacity disabled:opacity-50 flex items-center justify-center gap-2"
+                  >
+                    {isTransforming ? (
+                      <Loader2 className="w-5 h-5 animate-spin" />
+                    ) : (
+                      <Wand2 className="w-5 h-5" />
+                    )}
+                    Transformar em Roteiro
+                  </button>
+                  <button
+                    onClick={() => handleTransform("seo")}
+                    disabled={isTransforming}
+                    className="py-3 rounded-xl border border-[var(--primary)]/40 bg-[var(--primary)]/10 text-white font-bold hover:bg-[var(--primary)]/20 transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
+                  >
+                    {isTransforming ? (
+                      <Loader2 className="w-5 h-5 animate-spin" />
+                    ) : (
+                      <Megaphone className="w-5 h-5" />
+                    )}
+                    Descrição SEO com #
+                  </button>
+                </div>
+                {transformError && (
+                  <p className="text-sm text-red-400">{transformError}</p>
+                )}
+              </div>
+            )}
+          </div>
+
           {/* Modelo de IA */}
           <div className="bg-[#0f172a] border border-slate-800 rounded-2xl p-6">
             <div className="flex items-center gap-2 mb-4">
@@ -460,8 +748,34 @@ Gere ${videoCount > 1 ? `${videoCount} variações de roteiro` : "o roteiro"} no
               <h2 className="text-lg font-bold text-white">Resultado</h2>
             </div>
 
-            {generatedScript ? (
+            {generatedScript || transformedResult ? (
               <div className="space-y-4">
+                {transformedResult && (
+                  <div>
+                    <div className="flex items-center justify-between mb-2">
+                      <span className="text-xs text-slate-400 font-medium">
+                        {transformedMode === "seo" ? "DESCRIÇÃO SEO COM #" : "ROTEIRO A PARTIR DA TRANSCRIÇÃO"}
+                      </span>
+                      <button
+                        onClick={() => handleCopy(transformedResult)}
+                        className="text-slate-400 hover:text-white transition-colors"
+                      >
+                        <Copy className="w-4 h-4" />
+                      </button>
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#1e293b] text-sm text-slate-300 whitespace-pre-wrap max-h-[500px] overflow-y-auto">
+                      {transformedResult}
+                    </div>
+                    {transformedMode === "roteiro" && (
+                      <button
+                        onClick={handleUseAsScript}
+                        className="mt-2 w-full py-2 rounded-xl bg-gradient-to-r from-[var(--primary)] to-[var(--accent-pink)] text-white text-sm font-bold hover:opacity-90 transition-opacity"
+                      >
+                        Usar como roteiro
+                      </button>
+                    )}
+                  </div>
+                )}
                 <div>
                   <div className="flex items-center justify-between mb-2">
                     <span className="text-xs text-slate-400 font-medium">GANCHO</span>
@@ -496,6 +810,8 @@ Gere ${videoCount > 1 ? `${videoCount} variações de roteiro` : "o roteiro"} no
                   onClick={() => {
                     setGeneratedScript("");
                     setHook("");
+                    setTransformedResult("");
+                    setTransformedMode("");
                   }}
                   className="flex items-center gap-2 text-sm text-slate-400 hover:text-white transition-colors"
                 >
@@ -506,7 +822,7 @@ Gere ${videoCount > 1 ? `${videoCount} variações de roteiro` : "o roteiro"} no
             ) : (
               <div className="text-center py-12 text-slate-500">
                 <Sparkles className="w-12 h-12 mx-auto mb-3 opacity-30" />
-                <p className="text-sm">Preencha a ideia central e clique em gerar</p>
+                <p className="text-sm">Preencha a ideia central e clique em gerar, ou extraia um vídeo ou áudio e transforme a transcrição</p>
               </div>
             )}
           </div>
